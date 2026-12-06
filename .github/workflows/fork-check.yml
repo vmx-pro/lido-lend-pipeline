@@ -1,0 +1,180 @@
+name: fork-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-check-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fork-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RESULTS_REPO: vmx-pro/lido-lend-private-results
+    steps:
+      - name: Checkout pipeline
+        uses: actions/checkout@v4
+
+      - name: Prepare workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/results/logs" "$RUNNER_TEMP/work"
+          echo "workspace: ready"
+
+      - name: Install Foundry (official installer)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -L https://foundry.paradigm.xyz | bash >"$RUNNER_TEMP/results/logs/install-foundry.txt" 2>&1
+          export PATH="$HOME/.foundry/bin:$PATH"
+          foundryup >>"$RUNNER_TEMP/results/logs/install-foundry.txt" 2>&1
+          echo "foundry: done"
+
+      - name: Clone lend repo (for interfaces/context)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          git clone --recursive https://github.com/lidofinance/lend lend >"$RUNNER_TEMP/results/logs/clone-lend.txt" 2>&1
+          echo "clone lend: done"
+
+      - name: Run read-only fork smoke test
+        env:
+          MAINNET_RPC_URL: ${{ secrets.MAINNET_RPC_URL }}
+        shell: bash
+        run: |
+          set +e
+          export PATH="$HOME/.foundry/bin:$PATH"
+          if [ -z "${MAINNET_RPC_URL:-}" ]; then
+            echo "MAINNET_RPC_URL secret is not set. Add it with: gh secret set MAINNET_RPC_URL" >"$RUNNER_TEMP/results/logs/fork-check.txt"
+            echo "fork-check: skipped (missing secret)"
+            exit 0
+          fi
+
+          mkdir -p "$RUNNER_TEMP/work/forkcheck/src" "$RUNNER_TEMP/work/forkcheck/test"
+          cat > "$RUNNER_TEMP/work/forkcheck/foundry.toml" <<'TOML'
+          [profile.default]
+          src = "src"
+          test = "test"
+          solc_version = "0.8.24"
+          TOML
+
+          cat > "$RUNNER_TEMP/work/forkcheck/test/ForkSmoke.t.sol" <<'SOL'
+          // SPDX-License-Identifier: MIT
+          pragma solidity 0.8.24;
+
+          interface IERC20 {
+              function totalSupply() external view returns (uint256);
+              function balanceOf(address) external view returns (uint256);
+          }
+
+          interface IMorphoMinimal {
+              function owner() external view returns (address);
+              function feeRecipient() external view returns (address);
+          }
+
+          contract ForkSmoke {
+              // Addresses from https://docs.lido.fi/lend/deployed-contracts/ (read-only checks)
+              address constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
+              address constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
+              address constant ADAPTIVE_CURVE_IRM = 0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC;
+
+              function test_readonly_mainnet_views() external {
+                  uint256 blockNum = block.number;
+                  require(blockNum > 0, "no block");
+
+                  // Morpho owner/feeRecipient (view)
+                  address owner = IMorphoMinimal(MORPHO).owner();
+                  address fee = IMorphoMinimal(MORPHO).feeRecipient();
+                  require(owner != address(0), "owner zero");
+
+                  // wstETH totalSupply (view)
+                  uint256 ts = IERC20(WSTETH).totalSupply();
+                  require(ts > 0, "wsteth supply zero");
+
+                  // IRM has code
+                  uint256 size;
+                  address irm = ADAPTIVE_CURVE_IRM;
+                  assembly { size := extcodesize(irm) }
+                  require(size > 0, "irm no code");
+
+                  // silence unused warning
+                  fee;
+              }
+          }
+          SOL
+
+          cd "$RUNNER_TEMP/work/forkcheck"
+          forge test --fork-url "$MAINNET_RPC_URL" -vv >"$RUNNER_TEMP/results/logs/fork-check.txt" 2>&1
+          rc=$?
+          if [ $rc -eq 0 ]; then
+            echo "fork-check: passed (read-only fork view calls ok)"
+          else
+            echo "fork-check: failed (see logs/fork-check.txt in private results)"
+          fi
+          exit 0
+
+      - name: Write summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "# Fork Check Summary"
+            echo
+            echo "Generated (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            echo
+            echo "This workflow performs READ-ONLY view calls on a local mainnet fork (no transactions)."
+            echo
+            echo "## Result"
+            if [ -f "$RUNNER_TEMP/results/logs/fork-check.txt" ]; then
+              if grep -q "0 failed" "$RUNNER_TEMP/results/logs/fork-check.txt"; then
+                echo "- Fork smoke test: PASSED (see logs/fork-check.txt)"
+              elif grep -q "skipped (missing secret)" "$RUNNER_TEMP/results/logs/fork-check.txt"; then
+                echo "- Fork smoke test: SKIPPED (MAINNET_RPC_URL not set)"
+              else
+                echo "- Fork smoke test: FAILED (see logs/fork-check.txt)"
+              fi
+            else
+              echo "- Fork smoke test: no log"
+            fi
+          } > "$RUNNER_TEMP/results/SUMMARY.md"
+          echo "summary: done"
+
+      - name: Redact potential secrets from results
+        shell: bash
+        run: |
+          set +e
+          bash "$GITHUB_WORKSPACE/scripts/redact_results.sh" "$RUNNER_TEMP/results" >"$RUNNER_TEMP/results/logs/redact.txt" 2>&1
+          echo "redact: done"
+          exit 0
+
+      - name: Push results to private repo
+        env:
+          RESULTS_REPO_TOKEN: ${{ secrets.RESULTS_REPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${RESULTS_REPO_TOKEN:-}" ]; then
+            echo "results push: skipped (RESULTS_REPO_TOKEN not set)"
+            exit 0
+          fi
+          RUN_DIR="runs/$(date -u +%Y%m%d-%H%M%S)-fork-check-${GITHUB_RUN_ID}"
+          git config --global user.email "action@github.com"
+          git config --global user.name "github-actions[bot]"
+          git clone "https://x-access-token:${RESULTS_REPO_TOKEN}@github.com/${RESULTS_REPO}.git" "$RUNNER_TEMP/results-repo" >"$RUNNER_TEMP/results/logs/push-clone.txt" 2>&1
+          mkdir -p "$RUNNER_TEMP/results-repo/$RUN_DIR"
+          cp -R "$RUNNER_TEMP/results/." "$RUNNER_TEMP/results-repo/$RUN_DIR/"
+          rm -rf "$RUNNER_TEMP/results-repo/latest-fork-check"
+          mkdir -p "$RUNNER_TEMP/results-repo/latest-fork-check"
+          cp -R "$RUNNER_TEMP/results/." "$RUNNER_TEMP/results-repo/latest-fork-check/"
+          cd "$RUNNER_TEMP/results-repo"
+          git add -A
+          git commit -m "fork-check run ${GITHUB_RUN_ID}" >>"$RUNNER_TEMP/results/logs/push-commit.txt" 2>&1 || true
+          git push >>"$RUNNER_TEMP/results/logs/push-commit.txt" 2>&1
+          echo "results push: done"

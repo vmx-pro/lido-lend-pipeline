@@ -1,0 +1,300 @@
+name: baseline
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RESULTS_REPO: vmx-pro/lido-lend-private-results
+      TARGET_LEND: https://github.com/lidofinance/lend
+      TARGET_IRM: https://github.com/lidofinance/lend-irm
+      TARGET_MARKETS: https://github.com/lidofinance/lend-markets
+      TARGET_GUARDIAN: https://github.com/lidofinance/lend-guardian-daemon
+      TARGET_MORPHO: https://github.com/morpho-org/morpho-blue
+    steps:
+      - name: Checkout pipeline
+        uses: actions/checkout@v4
+
+      - name: Prepare workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/results/logs" "$RUNNER_TEMP/results/slither" "$RUNNER_TEMP/results/aderyn" "$RUNNER_TEMP/results/fuzz" "$RUNNER_TEMP/results/diff"
+          echo "workspace: ready"
+
+      - name: Install Foundry (official installer)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -L https://foundry.paradigm.xyz | bash >"$RUNNER_TEMP/results/logs/install-foundry.txt" 2>&1
+          export PATH="$HOME/.foundry/bin:$PATH"
+          foundryup >>"$RUNNER_TEMP/results/logs/install-foundry.txt" 2>&1
+          forge --version >>"$RUNNER_TEMP/results/logs/install-foundry.txt" 2>&1
+          echo "foundry: done"
+
+      - name: Install Python + Slither + solc-select
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip >"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1
+          python3 -m pip install slither-analyzer solc-select >>"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1
+          solc-select install 0.8.24 >>"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1 || true
+          solc-select install 0.8.19 >>"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1 || true
+          solc-select use 0.8.24 >>"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1 || solc-select use 0.8.19 >>"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1 || true
+          slither --version >>"$RUNNER_TEMP/results/logs/install-slither.txt" 2>&1
+          echo "slither: done"
+
+      - name: Install Aderyn (best-effort from source; upstream is retired)
+        shell: bash
+        run: |
+          set +e
+          # Aderyn README (checked) states it is retired and binaries withdrawn; source remains.
+          # Best-effort build from tagged source for reference. Failure is recorded, not fatal.
+          cargo install --git https://github.com/Cyfrin/aderyn --tag aderyn-v0.6.8 --locked >"$RUNNER_TEMP/results/logs/install-aderyn.txt" 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "Aderyn install failed (upstream retired / build issue). See logs/install-aderyn.txt" >"$RUNNER_TEMP/results/logs/aderyn-status.txt"
+            echo "aderyn: unavailable (see logs)"
+          else
+            aderyn --version >>"$RUNNER_TEMP/results/logs/install-aderyn.txt" 2>&1
+            echo "aderyn: done"
+          fi
+          exit 0
+
+      - name: Install Halmos
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade halmos >"$RUNNER_TEMP/results/logs/install-halmos.txt" 2>&1
+          halmos --version >>"$RUNNER_TEMP/results/logs/install-halmos.txt" 2>&1
+          echo "halmos: done"
+
+      - name: Install Medusa
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/crytic/medusa@latest >"$RUNNER_TEMP/results/logs/install-medusa.txt" 2>&1
+          # go install puts binary in $(go env GOPATH)/bin
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          medusa --version >>"$RUNNER_TEMP/results/logs/install-medusa.txt" 2>&1 || echo "medusa version command not supported" >>"$RUNNER_TEMP/results/logs/install-medusa.txt" 2>&1
+          echo "medusa: done"
+
+      - name: Clone targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          git clone --recursive "$TARGET_LEND" lend >"$RUNNER_TEMP/results/logs/clone-lend.txt" 2>&1
+          echo "clone lend: done"
+          git clone --recursive "$TARGET_IRM" lend-irm >"$RUNNER_TEMP/results/logs/clone-lend-irm.txt" 2>&1
+          echo "clone lend-irm: done"
+          git clone --recursive "$TARGET_MARKETS" lend-markets >"$RUNNER_TEMP/results/logs/clone-lend-markets.txt" 2>&1
+          echo "clone lend-markets: done"
+          git clone --recursive "$TARGET_GUARDIAN" lend-guardian-daemon >"$RUNNER_TEMP/results/logs/clone-lend-guardian-daemon.txt" 2>&1
+          echo "clone lend-guardian-daemon: done"
+          git clone --recursive "$TARGET_MORPHO" morpho-blue >"$RUNNER_TEMP/results/logs/clone-morpho-blue.txt" 2>&1
+          echo "clone morpho-blue: done"
+
+      - name: Record tool versions
+        shell: bash
+        run: |
+          set +e
+          export PATH="$HOME/.foundry/bin:$(go env GOPATH)/bin:$PATH"
+          {
+            echo "# Tool versions"
+            date -u +"%Y-%m-%dT%H:%M:%SZ"
+            echo "## forge"
+            forge --version 2>&1
+            echo "## slither"
+            slither --version 2>&1
+            echo "## solc-select"
+            solc-select versions 2>&1
+            echo "## aderyn"
+            aderyn --version 2>&1 || echo "aderyn not available"
+            echo "## halmos"
+            halmos --version 2>&1
+            echo "## medusa"
+            medusa --version 2>&1 || echo "medusa version unavailable"
+            echo "## python"
+            python3 --version 2>&1
+            echo "## go"
+            go version 2>&1
+          } > "$RUNNER_TEMP/results/logs/tool-versions.txt"
+          echo "versions: recorded"
+
+      - name: Build and test (foundry repos)
+        shell: bash
+        run: |
+          set +e
+          export PATH="$HOME/.foundry/bin:$PATH"
+          for repo in lend lend-irm lend-markets; do
+            if [ -d "$RUNNER_TEMP/work/$repo" ]; then
+              (cd "$RUNNER_TEMP/work/$repo" && forge build) >"$RUNNER_TEMP/results/logs/${repo}-build.txt" 2>&1
+              echo "${repo} build: $([ $? -eq 0 ] && echo done || echo failed)"
+              (cd "$RUNNER_TEMP/work/$repo" && forge test -vv) >"$RUNNER_TEMP/results/logs/${repo}-test.txt" 2>&1
+              rc=$?
+              # extract a safe summary line
+              tail -n 2 "$RUNNER_TEMP/results/logs/${repo}-test.txt" | tr '\n' ' ' > "$RUNNER_TEMP/results/logs/${repo}-test-summary.txt" 2>&1 || true
+              echo "${repo} test: $([ $rc -eq 0 ] && echo done || echo done-with-failures)"
+            else
+              echo "${repo}: missing" >"$RUNNER_TEMP/results/logs/${repo}-build.txt"
+              echo "${repo}: missing"
+            fi
+          done
+          # lend-guardian-daemon may not be a foundry project; detect
+          if [ -f "$RUNNER_TEMP/work/lend-guardian-daemon/foundry.toml" ]; then
+            (cd "$RUNNER_TEMP/work/lend-guardian-daemon" && forge build) >"$RUNNER_TEMP/results/logs/lend-guardian-daemon-build.txt" 2>&1
+            echo "lend-guardian-daemon build: $([ $? -eq 0 ] && echo done || echo failed)"
+            (cd "$RUNNER_TEMP/work/lend-guardian-daemon" && forge test -vv) >"$RUNNER_TEMP/results/logs/lend-guardian-daemon-test.txt" 2>&1
+            echo "lend-guardian-daemon test: $([ $? -eq 0 ] && echo done || echo done-with-failures)"
+          else
+            {
+              echo "No foundry.toml detected at repo root; guardian daemon is not a Foundry project."
+              echo "Listing src folder:"
+              find "$RUNNER_TEMP/work/lend-guardian-daemon/src" -maxdepth 3 -type f 2>/dev/null | sort || echo "(no src folder found)"
+            } >"$RUNNER_TEMP/results/logs/lend-guardian-daemon-build.txt" 2>&1
+            echo "not a foundry project" >"$RUNNER_TEMP/results/logs/lend-guardian-daemon-test.txt"
+            echo "lend-guardian-daemon: not a foundry project (src listed)"
+          fi
+          exit 0      - name: Slither analysis
+        shell: bash
+        run: |
+          set +e
+          export PATH="$HOME/.foundry/bin:$PATH"
+          for repo in lend lend-irm lend-markets; do
+            if [ -d "$RUNNER_TEMP/work/$repo" ]; then
+              # Select a solc version based on pragma when possible; fallback to 0.8.24
+              SOLCVER="0.8.24"
+              if grep -RhoE "pragma solidity[^;]*;" "$RUNNER_TEMP/work/$repo/src" 2>/dev/null | grep -q "0.8.19"; then SOLCVER="0.8.19"; fi
+              solc-select use "$SOLCVER" >"$RUNNER_TEMP/results/logs/${repo}-solc-select.txt" 2>&1 || true
+              (cd "$RUNNER_TEMP/work/$repo" && slither . --compile-force-framework foundry --json "$RUNNER_TEMP/results/slither/${repo}.json") >"$RUNNER_TEMP/results/slither/${repo}.txt" 2>&1
+              echo "slither ${repo}: done"
+            else
+              echo "missing repo" >"$RUNNER_TEMP/results/slither/${repo}.txt"
+              echo "slither ${repo}: missing"
+            fi
+          done
+          exit 0
+
+      - name: Aderyn analysis (best-effort)
+        shell: bash
+        run: |
+          set +e
+          export PATH="$HOME/.foundry/bin:$HOME/.cargo/bin:$PATH"
+          if ! command -v aderyn >/dev/null 2>&1; then
+            for repo in lend lend-irm lend-markets; do
+              echo "Aderyn unavailable (retired upstream / install failed). See logs/install-aderyn.txt" >"$RUNNER_TEMP/results/aderyn/${repo}.md"
+            done
+            echo "aderyn: skipped (unavailable)"
+            exit 0
+          fi
+          for repo in lend lend-irm lend-markets; do
+            if [ -d "$RUNNER_TEMP/work/$repo" ]; then
+              (cd "$RUNNER_TEMP/work/$repo" && aderyn . -o "$RUNNER_TEMP/results/aderyn/${repo}.md") >"$RUNNER_TEMP/results/logs/${repo}-aderyn.txt" 2>&1
+              echo "aderyn ${repo}: done"
+            else
+              echo "missing repo" >"$RUNNER_TEMP/results/aderyn/${repo}.md"
+              echo "aderyn ${repo}: missing"
+            fi
+          done
+          exit 0
+
+      - name: Inventory and run existing fuzz/invariant tests
+        shell: bash
+        run: |
+          set +e
+          export PATH="$HOME/.foundry/bin:$PATH"
+          for repo in lend lend-irm lend-markets lend-guardian-daemon; do
+            if [ -d "$RUNNER_TEMP/work/$repo" ]; then
+              bash "$GITHUB_WORKSPACE/scripts/collect_fuzz_info.sh" "$RUNNER_TEMP/work/$repo" "$RUNNER_TEMP/results/fuzz/${repo}-inventory.md"
+              if [ -f "$RUNNER_TEMP/work/$repo/foundry.toml" ]; then
+                # Run tests that look like invariants/fuzz by name pattern; also run default suite as fallback recorded separately.
+                (cd "$RUNNER_TEMP/work/$repo" && forge test --match-path "*invariant*" -vv) >"$RUNNER_TEMP/results/fuzz/${repo}-invariant-run.txt" 2>&1
+                (cd "$RUNNER_TEMP/work/$repo" && forge test --match-test "invariant" -vv) >>"$RUNNER_TEMP/results/fuzz/${repo}-invariant-run.txt" 2>&1
+                # capture summary
+                tail -n 2 "$RUNNER_TEMP/results/fuzz/${repo}-invariant-run.txt" >"$RUNNER_TEMP/results/fuzz/${repo}-run.txt" 2>&1 || true
+                echo "fuzz/invariant ${repo}: done"
+              else
+                echo "No foundry.toml; cannot run forge invariant tests." >"$RUNNER_TEMP/results/fuzz/${repo}-run.txt"
+                echo "fuzz/invariant ${repo}: n/a"
+              fi
+            fi
+          done
+          exit 0
+
+      - name: Diff report (Morpho Blue vs Lido Lend)
+        shell: bash
+        run: |
+          set +e
+          bash "$GITHUB_WORKSPACE/scripts/diff_report.sh" "$RUNNER_TEMP/work/lend" "$RUNNER_TEMP/work/morpho-blue" "$RUNNER_TEMP/results/diff/morpho-vs-lido.md" >"$RUNNER_TEMP/results/logs/diff-report.txt" 2>&1
+          echo "diff report: done"
+          exit 0
+
+      - name: Build SUMMARY.md
+        shell: bash
+        run: |
+          set +e
+          # Collect errors (non-fatal) for the summary
+          {
+            echo "## Errors observed during run (non-fatal)"
+            echo
+            for f in "$RUNNER_TEMP"/results/logs/*; do
+              if [ -f "$f" ]; then
+                if grep -qiE "error:|fatal:|command not found|Traceback|FAILED" "$f"; then
+                  echo "- \`logs/$(basename "$f")\`: contains error indicators (see file)."
+                fi
+              fi
+            done
+            echo
+            echo "Notes:"
+            echo "- Aderyn upstream is retired (per official README); the workflow attempts a best-effort source build and records the outcome."
+            echo "- Some repos may not be Foundry projects; this is recorded."
+          } > "$RUNNER_TEMP/results/logs/errors.md"
+          bash "$GITHUB_WORKSPACE/scripts/build_summary.sh" "$RUNNER_TEMP/results" "$RUNNER_TEMP/results/SUMMARY.md" >"$RUNNER_TEMP/results/logs/summary-build.txt" 2>&1
+          echo "summary: done"
+          exit 0
+
+      - name: Redact potential secrets from results
+        shell: bash
+        run: |
+          set +e
+          bash "$GITHUB_WORKSPACE/scripts/redact_results.sh" "$RUNNER_TEMP/results" >"$RUNNER_TEMP/results/logs/redact.txt" 2>&1
+          echo "redact: done"
+          exit 0
+
+      - name: Push results to private repo
+        env:
+          RESULTS_REPO_TOKEN: ${{ secrets.RESULTS_REPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${RESULTS_REPO_TOKEN:-}" ]; then
+            echo "results push: skipped (RESULTS_REPO_TOKEN not set)"
+            exit 0
+          fi
+          RUN_DIR="runs/$(date -u +%Y%m%d-%H%M%S)-baseline-${GITHUB_RUN_ID}"
+          git config --global user.email "action@github.com"
+          git config --global user.name "github-actions[bot]"
+          git clone "https://x-access-token:${RESULTS_REPO_TOKEN}@github.com/${RESULTS_REPO}.git" "$RUNNER_TEMP/results-repo" >"$RUNNER_TEMP/results/logs/push-clone.txt" 2>&1
+          mkdir -p "$RUNNER_TEMP/results-repo/$RUN_DIR"
+          cp -R "$RUNNER_TEMP/results/." "$RUNNER_TEMP/results-repo/$RUN_DIR/"
+          # also update latest pointer
+          rm -rf "$RUNNER_TEMP/results-repo/latest"
+          mkdir -p "$RUNNER_TEMP/results-repo/latest"
+          cp -R "$RUNNER_TEMP/results/." "$RUNNER_TEMP/results-repo/latest/"
+          cd "$RUNNER_TEMP/results-repo"
+          git add -A
+          git commit -m "baseline run ${GITHUB_RUN_ID}" >>"$RUNNER_TEMP/results/logs/push-commit.txt" 2>&1 || true
+          git push >>"$RUNNER_TEMP/results/logs/push-commit.txt" 2>&1
+          echo "results push: done"
